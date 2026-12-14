@@ -1,0 +1,46 @@
+# HealthGuide Myanmar — Profile Migration Test Plan
+
+**Status:** Test cases prepared; not executed.  
+**Scope:** Signup-to-profile trigger, existing login/profile reads, profile-edit boundary, and admin authorization. No SQL has been run and no remote data has been changed.
+
+## Preconditions
+
+- Confirm the Dashboard is the intended Supabase project and repeat the read-only schema/policy/trigger checks documented in `SUPABASE_MIGRATION_PLAN.md`.
+- Apply `SUPABASE_SAFE_MIGRATION.sql` only after its review and approval. Do not run it against production just to test. Prefer a staging project with the same reviewed schema, or use explicitly designated test accounts in the intended project after backup and approval.
+- Record pre-test counts and IDs privately. Never include passwords, access tokens, publishable/secret keys, or real user email addresses in screenshots or shared logs.
+- The active signup code in `features.js` sends the display name as `options.data.name` (not `full_name`). The trigger reads `raw_user_meta_data ->> 'name'`. The profiles schema has non-null `email` and `display_name`; the trigger/backfill use `coalesce(..., '')`, and explicitly set `role='user'`.
+- Existing application code has no profile edit feature: it selects profiles for the signed-in user and for admin dashboard lists, but does not insert, update, or upsert profiles. Therefore this migration deliberately adds no UPDATE policy.
+
+## Test cases
+
+| ID | Scenario | Steps | Expected result |
+|---|---|---|---|
+| M1 | New signup with email confirmation enabled | Register a new test account with a display name. Check `auth.users` and `profiles` privately before confirming email. Then confirm and sign in. | Auth user and exactly one linked profile exist. Profile `id` matches Auth UUID; email/name are copied; role defaults to `user`. Confirmation affects session availability, not profile creation. No signup database error. |
+| M2 | New signup with confirmation disabled (if this is the configured project behavior) | Register a different test account and observe the returned session, then load the site. | Exactly one linked `user` profile exists; the app loads it without `Supabase profile is missing`. |
+| M3 | Duplicate signup/retry safety | Repeat signup for the same test account, and rerun the migration in staging after it succeeds. | Supabase does not create a second Auth user/profile. The migration rerun leaves the existing profile and role unchanged; the trigger's `ON CONFLICT DO NOTHING` protects against duplicate profile insertion. |
+| M4 | Existing user/admin login and field preservation | Before migration, privately export/snapshot every existing profile's `id`, `email`, `display_name`, `role`, `created_at`, and `updated_at`. Include all known admin profile IDs. After migration, compare those same rows/fields and log in with designated regular and admin test accounts. | Every pre-existing profile field, including each admin role and timestamp, is identical. Existing users can still sign in and load their profile. Migration does not promote or demote any account. |
+| M5 | Existing Auth user missing a profile | In staging, record the Auth user's UUID and confirm no profile exists. Apply the approved migration and query that UUID again. | Exactly one profile is added with role `user` and Auth email/name metadata. Existing profile rows are untouched. No Auth account is changed or removed. The migration never infers admin status; if an intended admin had no profile, the project owner must separately verify and promote that exact account after review. |
+| M6 | User profile SELECT isolation | As a regular test user, read the current user's profile, then attempt to select a different user's profile. | Own profile is readable; another user's profile is not returned. Existing admin visibility remains governed by `is_healthguide_admin()` and the SELECT policy. |
+| M7 | Profile editing boundary | As a regular user, attempt to update `display_name` and separately attempt to set `role='admin'` through a direct authenticated API/SQL test in staging. | Both updates are denied by RLS (no UPDATE policy). No display-name or role value changes. This confirms the current app's profile editing is unsupported and no unnecessary UPDATE policy was added. |
+| M8 | Profile INSERT privilege boundary | First inspect effective `INSERT` table privilege for `authenticated`. Without that privilege, an attempted insert is denied at the table-privilege layer and does not prove RLS behavior. If the privilege already exists, use a fresh staging Auth account with no profile: try another UUID and own UUID with `role='admin'`; optionally verify own UUID with `role='user'` only if that account has no profile and the existing policy/grant permit it. | Do not grant INSERT or change RLS just to run this test. Record whether each denial came from table privileges or RLS. Where the request reaches RLS, another UUID and role escalation must be rejected; the policy's own-user condition remains unchanged. |
+| M9 | Admin authorization | With a verified admin test account, read admin-only users/activity/feedback according to existing policies. Repeat as a regular user after changing only local browser storage to `hgRole='admin'`. | Database returns admin-level data only to the real database admin role. Editing localStorage never grants authorization. This migration neither changes `is_healthguide_admin()` nor promotes accounts. |
+| M10 | Function definition, owner, and permissions | Inspect `pg_get_functiondef`, `prosrc`, owner, language, return type, argument count, `SECURITY DEFINER`, `proconfig`, and browser-role `EXECUTE` privileges. Do not invoke the trigger function directly. | New function is owned by `postgres`, has the exact reviewed body, PL/pgSQL trigger return type, zero arguments, `SECURITY DEFINER`, and exactly an empty `search_path`; anon/authenticated cannot execute it directly. `is_healthguide_admin()` remains unchanged and retains its reviewed owner/config/grants. |
+| M11 | Idempotent rerun and fail-closed mismatch | In staging, run the reviewed migration twice. Separately, in a disposable test project only, pre-create the migration's function name with a changed body/owner/config and rerun. | A correct first run can be repeated without duplicate triggers or changes to profiles. A same-name function with any different body or security attribute aborts the transaction before creating the trigger/backfill. |
+| M12 | Non-destructive behavior | Compare table names, pre-existing profile IDs/roles, and counts before and after migration. | No table/policy is dropped or recreated; every pre-existing profile value remains unchanged. Only missing profiles for existing Auth UUIDs may be added, alongside the dedicated trigger function and `auth.users` AFTER INSERT trigger. |
+| M13 | NULL and absent metadata handling | In a staging project, create a test Auth email user without a `name` metadata value, and exercise a NULL/absent email path only if the project's Auth configuration permits it. | `display_name` is stored as an empty string when metadata is absent; `email` is stored as an empty string if Auth supplies NULL, satisfying the verified NOT NULL columns. Role remains `user`. |
+| M14 | Email confirmation and later email changes | Run M1/M2 for the configured confirmation modes. In staging, change the email of a designated test Auth account after signup and compare its Auth email with `profiles.email`. | Confirmation enabled: trigger creates the profile during Auth user creation even though the browser receives no session; confirmation-disabled: app immediately reads the trigger-created profile. A later Auth email change does not synchronize `profiles.email`; the active app has no email-edit feature, so treat any synchronization requirement as a separate future change. |
+
+## Acceptance criteria
+
+- New Auth users receive one default-role profile without frontend profile INSERT code.
+- Existing accounts still log in and existing profile fields/roles remain unchanged.
+- Regular users cannot insert another user's profile, promote themselves, or update their profile under the current no-edit feature set.
+- Admin authorization continues to rely on the database role/RLS; local browser state cannot grant access.
+- `is_healthguide_admin()` permissions and definition remain unchanged.
+- Every pre-existing profile field, especially admin roles, is byte-for-byte/value-for-value unchanged by migration.
+- Migration reruns safely, leaves all existing tables and profile rows intact, and only creates missing profile rows for Auth users.
+- Any test result that differs from expectation stops rollout. Do not broaden RLS or manually repair records without a separate review.
+
+## If profile editing is added later
+
+Do not add a broad UPDATE policy as part of this migration. First define the editable fields and implement the feature, then design a separate least-privilege change. It must prevent changing `id`, `email` (unless email change is deliberately handled through Supabase Auth), or `role`; enforce `id = auth.uid()` and retain the current role in both `USING` and `WITH CHECK`. Test role-escalation attempts before release.
